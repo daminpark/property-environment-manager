@@ -173,7 +173,7 @@ def test_long_run_tasks_are_per_fan_quiet_and_recover_independently(house: str) 
 def test_v1_automation_ids_are_unique_and_battery_is_not_duplicated() -> None:
     ids = re.findall(r'^  - id: "([^"]+)"$', TEMPLATE, re.MULTILINE)
 
-    assert len(ids) == 6
+    assert len(ids) == 7
     assert len(ids) == len(set(ids))
     assert "_battery" not in TEMPLATE
     assert "battery_low" not in TEMPLATE
@@ -191,3 +191,37 @@ def test_power_on_announcements_are_kept_for_ten_minutes_per_device(house: str) 
     assert "as_timestamp(now()) - 600" in sensor
     assert "this.attributes.get('recent', {})" in sensor
     assert "rest_command" not in sensor and "notify" not in sensor
+
+
+@pytest.mark.parametrize("house", ["193", "195"])
+def test_missing_zigbee_devices_are_remembered_until_they_come_back(house: str) -> None:
+    rendered = render(house)
+    start = rendered.index(f"{house} Zigbee Missing V1")
+    block = rendered[rendered.rindex("  - triggers:", 0, start):rendered.index("  - triggers:", start)]
+    assert "topic: zigbee2mqtt/bridge/event" in block
+    assert f'topic: "vbr/zigbee/{house}/missing"' in block  # devices that left before this existed
+    assert f'unique_id: "device_health_events_v1_{house}_zigbee_missing"' in block
+    assert "kind in ['device_leave', 'missing']" in block
+    assert "'device_joined', 'device_announce',\n                                   'device_interview', 'found'" in block
+    assert "this.attributes.get('missing', {})" in block
+    assert "rest_command" not in block and "notify" not in block
+
+
+@pytest.mark.parametrize("house", ["193", "195"])
+def test_pairing_reopens_when_a_missing_devices_room_is_used(house: str) -> None:
+    rendered = render(house)
+    rejoin = automation(rendered, f"device_health_events_v1_{house}_zigbee_rejoin_window")
+
+    # A sibling powering on (Zigbee announce) or the room's door being unlocked.
+    assert "topic: zigbee2mqtt/bridge/event" in rejoin
+    assert "payload.get('type', '') == 'device_announce'" in rejoin
+    for room in ("1", "2", "3", "4", "5", "6", "a", "b", "k"):
+        assert f"lock.{house}_{room}_lock" in rejoin
+    assert 'to: "unlocked"' in rejoin
+    # Only for a device missing from that same room, and one window at a time.
+    assert f"state_attr('sensor.{house}_zigbee_missing_v1', 'missing')" in rejoin
+    assert "name.split('.')[1] == room" in rejoin
+    assert '"time": 254' in rejoin
+    assert 'delay: "00:04:00"' in rejoin
+    assert "mode: single" in rejoin and "max_exceeded: silent" in rejoin
+    assert "rest_command" not in rejoin and "notify" not in rejoin

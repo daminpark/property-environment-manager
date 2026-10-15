@@ -48,6 +48,56 @@ template:
             {% endif %}
             {{ ns.out }}
 
+  # Zigbee devices that have left and not come back, by IEEE address (local
+  # only): {ieee: friendly name}. Added on a leave, removed as soon as that
+  # device joins or announces itself again. A device that left before this
+  # existed can be added by hand by publishing to vbr/zigbee/__HOUSE__/missing
+  # the same shape as a Zigbee2MQTT event:
+  #   {"type": "missing", "data": {"ieee_address": "0x…", "friendly_name": "…"}}
+  # ("type": "found" removes one).
+  - triggers:
+      - trigger: mqtt
+        topic: zigbee2mqtt/bridge/event
+      - trigger: mqtt
+        topic: "vbr/zigbee/__HOUSE__/missing"
+    actions:
+      - variables:
+          missing: >-
+            {% set payload = trigger.payload_json
+               if trigger.payload_json is defined
+                  and trigger.payload_json is mapping else {} %}
+            {% set raw_data = payload.get('data', {}) %}
+            {% set data = raw_data if raw_data is mapping else {} %}
+            {% set kind = payload.get('type', '')
+               | default('', true) | string | trim | lower %}
+            {% set ieee = data.get('ieee_address', '')
+               | default('', true) | string | trim | lower %}
+            {% set name = data.get('friendly_name', '')
+               | default('', true) | string | trim %}
+            {% set previous = this.attributes.get('missing', {})
+               if this is defined and this.attributes is defined
+                  and this.attributes.get('missing') is mapping else {} %}
+            {% set back = kind in ['device_joined', 'device_announce',
+                                   'device_interview', 'found'] %}
+            {% set ns = namespace(out={}) %}
+            {% for key, value in previous.items() %}
+              {% if not (back and key == ieee) %}
+                {% set ns.out = dict(ns.out, **{key: value}) %}
+              {% endif %}
+            {% endfor %}
+            {% if kind in ['device_leave', 'missing'] and ieee | length > 0
+                  and name | length > 0 and name | lower != ieee %}
+              {% set ns.out = dict(ns.out, **{ieee: name}) %}
+            {% endif %}
+            {{ ns.out }}
+    sensor:
+      - name: "__HOUSE__ Zigbee Missing V1"
+        unique_id: "device_health_events_v1___HOUSE___zigbee_missing"
+        icon: mdi:lightbulb-question
+        state: "{{ missing | count }}"
+        attributes:
+          missing: "{{ missing }}"
+
   - triggers:
       - trigger: homeassistant
         event: start
@@ -291,7 +341,8 @@ automation:
                     {{ device_name if device_name else 'A Zigbee device' }}
                     left the Zigbee network. It powered on {{ power_ons }}
                     time{{ '' if power_ons | int == 1 else 's' }} in the 10
-                    minutes before. Pairing is open for 120 seconds.
+                    minutes before. Pairing is open for 120 seconds, and opens
+                    again whenever its room is next used.
                   entity_ids: []
           - conditions:
               - condition: template
@@ -337,6 +388,77 @@ automation:
                   entity_ids: []
     mode: queued
     max: 20
+
+  # A bulb reset by quick switching keeps looking for a network whenever it
+  # has power, so it can rejoin under its old name on its own, but only while
+  # pairing is open. The window after the leave is often missed (the switch
+  # goes off again), so while a device is missing, open pairing whenever its
+  # room is about to use the light: another device there powers on, or the
+  # room's door is unlocked.
+  - id: "device_health_events_v1___HOUSE___zigbee_rejoin_window"
+    alias: "Device Health Events V1 __HOUSE__: Zigbee Rejoin Window"
+    description: >-
+      While a Zigbee device is missing, open pairing when a device in its room
+      powers on or the room's door is unlocked, so it rejoins by itself.
+    triggers:
+      - trigger: mqtt
+        topic: zigbee2mqtt/bridge/event
+        id: power_on
+      - trigger: state
+        entity_id:
+          - lock.__HOUSE___1_lock
+          - lock.__HOUSE___2_lock
+          - lock.__HOUSE___3_lock
+          - lock.__HOUSE___4_lock
+          - lock.__HOUSE___5_lock
+          - lock.__HOUSE___6_lock
+          - lock.__HOUSE___a_lock
+          - lock.__HOUSE___b_lock
+          - lock.__HOUSE___k_lock
+        to: "unlocked"
+        id: door
+    variables:
+      room: >-
+        {% if trigger.id == 'door' %}
+          {{ trigger.entity_id.split('.')[1].split('_')[1] }}
+        {% else %}
+          {% set payload = trigger.payload_json
+             if trigger.payload_json is defined
+                and trigger.payload_json is mapping else {} %}
+          {% set raw_data = payload.get('data', {}) %}
+          {% set data = raw_data if raw_data is mapping else {} %}
+          {% set name = data.get('friendly_name', '')
+             | default('', true) | string | trim %}
+          {{ name.split('.')[1]
+             if payload.get('type', '') == 'device_announce'
+                and name.split('.') | count >= 3 else '' }}
+        {% endif %}
+      missing_here: >-
+        {% set missing = state_attr('sensor.__HOUSE___zigbee_missing_v1', 'missing') %}
+        {% set names = missing.values() | list if missing is mapping else [] %}
+        {% set ns = namespace(found=[]) %}
+        {% for name in names %}
+          {% if room | length > 0 and name.split('.') | count >= 3
+                and name.split('.')[1] == room %}
+            {% set ns.found = ns.found + [name] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.found }}
+    conditions:
+      - condition: template
+        value_template: "{{ missing_here | count > 0 }}"
+    actions:
+      - action: mqtt.publish
+        continue_on_error: true
+        data:
+          topic: zigbee2mqtt/bridge/request/permit_join
+          payload: '{"value": true, "time": 254}'
+          qos: 0
+          retain: false
+      # One window at a time: the room keeps powering on while it is used.
+      - delay: "00:04:00"
+    mode: single
+    max_exceeded: silent
 
   - id: "device_health_events_v1___HOUSE___fan_humidity_stale"
     alias: "Device Health Events V1 __HOUSE__: Running Fan Humidity Stale"
