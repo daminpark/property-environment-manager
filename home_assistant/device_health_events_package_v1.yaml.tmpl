@@ -60,8 +60,17 @@ template:
         topic: zigbee2mqtt/bridge/event
       - trigger: mqtt
         topic: "vbr/zigbee/__HOUSE__/missing"
-    actions:
-      - variables:
+    sensor:
+      - name: "__HOUSE__ Zigbee Missing V1"
+        unique_id: "device_health_events_v1___HOUSE___zigbee_missing"
+        icon: mdi:lightbulb-question
+        state: >-
+          {% set payload = trigger.payload_json
+             if trigger.payload_json is defined
+                and trigger.payload_json is mapping else {} %}
+          {{ payload.get('type', 'unknown') | default('unknown', true) | string | trim | lower }}
+        attributes:
+          # Rendered here, where `this` (the previous state) is available.
           missing: >-
             {% set payload = trigger.payload_json
                if trigger.payload_json is defined
@@ -90,13 +99,6 @@ template:
               {% set ns.out = dict(ns.out, **{ieee: name}) %}
             {% endif %}
             {{ ns.out }}
-    sensor:
-      - name: "__HOUSE__ Zigbee Missing V1"
-        unique_id: "device_health_events_v1___HOUSE___zigbee_missing"
-        icon: mdi:lightbulb-question
-        state: "{{ missing | count }}"
-        attributes:
-          missing: "{{ missing }}"
 
   - triggers:
       - trigger: homeassistant
@@ -434,12 +436,14 @@ automation:
                 and name.split('.') | count >= 3 else '' }}
         {% endif %}
       missing_here: >-
+        {# A room such as "6" arrives as the number 6: compare as text. #}
+        {% set here = '' if room is none else room | string | trim %}
         {% set missing = state_attr('sensor.__HOUSE___zigbee_missing_v1', 'missing') %}
         {% set names = missing.values() | list if missing is mapping else [] %}
         {% set ns = namespace(found=[]) %}
         {% for name in names %}
-          {% if room | length > 0 and name.split('.') | count >= 3
-                and name.split('.')[1] == room %}
+          {% if here | length > 0 and name.split('.') | count >= 3
+                and name.split('.')[1] == here %}
             {% set ns.found = ns.found + [name] %}
           {% endif %}
         {% endfor %}

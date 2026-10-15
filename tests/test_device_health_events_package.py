@@ -204,6 +204,9 @@ def test_missing_zigbee_devices_are_remembered_until_they_come_back(house: str) 
     assert "kind in ['device_leave', 'missing']" in block
     assert "'device_joined', 'device_announce',\n                                   'device_interview', 'found'" in block
     assert "this.attributes.get('missing', {})" in block
+    # Worked out in the attribute itself: `this` is not available in a
+    # trigger-based template's actions, so the list would reset every event.
+    assert "actions:" not in block and "attributes:\n          # Rendered here" in block
     assert "rest_command" not in block and "notify" not in block
 
 
@@ -220,7 +223,8 @@ def test_pairing_reopens_when_a_missing_devices_room_is_used(house: str) -> None
     assert 'to: "unlocked"' in rejoin
     # Only for a device missing from that same room, and one window at a time.
     assert f"state_attr('sensor.{house}_zigbee_missing_v1', 'missing')" in rejoin
-    assert "name.split('.')[1] == room" in rejoin
+    assert "name.split('.')[1] == here" in rejoin
+    assert "room | string" in rejoin  # "6" is rendered as the number 6
     assert '"time": 254' in rejoin
     assert 'delay: "00:04:00"' in rejoin
     assert "mode: single" in rejoin and "max_exceeded: silent" in rejoin
