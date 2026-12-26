@@ -92,8 +92,13 @@ script:
   room_lights_v1___HOUSE___stair_recover:
     alias: "Room Lights V1 __HOUSE__: Stair Recovery"
     description: >-
-      Open pairing and switch the stair relay off and on once, so reset stair
-      bulbs look for the network again.
+      Switch the stair relay off and on once, which brings back a hung bulb.
+      Pairing opens for two minutes only if a stair bulb is still missing
+      after that (it was reset, not hung), or when asked for by hand.
+    fields:
+      pairing:
+        description: Open pairing even if every known stair bulb came back.
+        example: false
     mode: single
     max_exceeded: silent
     sequence:
@@ -103,13 +108,6 @@ script:
       # Only from a known-good start: the relay is the stairs' only power.
       - condition: template
         value_template: "{{ is_state(relay, 'on') }}"
-      - action: mqtt.publish
-        continue_on_error: true
-        data:
-          topic: zigbee2mqtt/bridge/request/permit_join
-          payload: '{"value": true, "time": 254}'
-          qos: 0
-          retain: false
       - action: switch.turn_off
         target:
           entity_id: "{{ relay }}"
@@ -127,9 +125,31 @@ script:
       # The bulbs come back at whatever level they last held; put the stairs
       # back to the level they had, now and again once new bulbs have joined.
       - repeat:
-          for_each: ["00:00:20", "00:02:30"]
+          for_each: ["00:00:20", "00:00:20", "00:02:10"]
           sequence:
             - delay: "{{ repeat.item }}"
+            # Forty seconds after the power is back, a hung bulb has answered.
+            # One still missing was factory-reset and needs the network open;
+            # the window closes by itself before the last pass.
+            - if:
+                - condition: template
+                  value_template: >-
+                    {% set ns = namespace(missing=0) %}
+                    {% for light in states.light %}
+                      {% if light.entity_id.startswith('light.__HOUSE___stairway_light_')
+                            and light.state == 'unavailable' %}
+                        {% set ns.missing = ns.missing + 1 %}
+                      {% endif %}
+                    {% endfor %}
+                    {{ repeat.index == 2 and (pairing | default(false) | bool or ns.missing > 0) }}
+              then:
+                - action: mqtt.publish
+                  continue_on_error: true
+                  data:
+                    topic: zigbee2mqtt/bridge/request/permit_join
+                    payload: '{"value": true, "time": 120}'
+                    qos: 0
+                    retain: false
             - if:
                 - condition: template
                   value_template: "{{ level is number and level > 0 }}"
@@ -466,6 +486,10 @@ automation:
                 value_template: "{{ job == 'stairs' }}"
             sequence:
               - action: script.room_lights_v1___HOUSE___stair_recover
+                data:
+                  pairing: >-
+                    {{ trigger.id == 'asked' and trigger.json is mapping
+                       and trigger.json.get('pairing', false) | bool }}
           - conditions:
               - condition: template
                 value_template: "{{ job == 'reset' }}"

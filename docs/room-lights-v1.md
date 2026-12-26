@@ -23,13 +23,15 @@ missed every bulb that was switched off at the wall at that moment.
   now or days later, and leaves the list only once it reports full brightness.
   Bulbs that were off but powered are switched back off.
 - **Stair recovery.** Stair bulbs sit on a relay that is always on, so a hung
-  bulb never gets a power cycle. The script opens pairing, cuts the relay for
-  five seconds, switches it back on (retrying, because the switch reaches the
-  hub through those same bulbs) and puts the stairs back at their level. It
+  bulb never gets a power cycle. The script cuts the relay for five seconds,
+  switches it back on (retrying, because the switch reaches the hub through
+  those same bulbs) and puts the stairs back at their level. Pairing opens for
+  two minutes only if a stair bulb is still missing forty seconds later (it
+  was reset, not hung), so most runs never open the network. It
   runs by itself when a stair bulb has not answered for half an hour (checked
   hourly), at most once in twenty hours and only between 09:00 and 21:00.
 - **Manual jobs.** A local-only webhook (`vbr_room_lights_webhook_id` in the
-  box's `secrets.yaml`) takes `{"do": "stairs"}` or
+  box's `secrets.yaml`) takes `{"do": "stairs"}` (add `"pairing": true` to open pairing anyway) or
   `{"do": "reset", "groups": ["light.<house>_<area>_lights"]}`.
 
 The Guest App does not rely on the groups: it sends each change to the room's

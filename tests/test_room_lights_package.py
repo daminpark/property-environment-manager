@@ -82,7 +82,12 @@ def test_stair_recovery_power_cycles_the_relay_once_and_always_switches_it_back_
     # first attempt failed because the switch reaches the hub through the very
     # bulbs it had just cut.
     assert "{{ is_state(relay, 'on') }}" in recover
-    assert recover.index("permit_join") < recover.index("switch.turn_off") < recover.index("switch.turn_on")
+    assert recover.index("switch.turn_off") < recover.index("switch.turn_on") < recover.index("permit_join")
+    # The network is opened only for a bulb that the power cycle did not bring
+    # back (or on request), and for two minutes, not for every run.
+    assert "repeat.index == 2 and (pairing | default(false) | bool or ns.missing > 0)" in recover
+    assert '"time": 120' in recover
+    assert recover.count("permit_join") == 1
     assert recover.count("switch.turn_off") == 1
     assert "is_state(relay, 'on') or repeat.index >= 20" in recover
     assert "mode: single" in recover
