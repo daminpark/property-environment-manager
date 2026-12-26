@@ -26,7 +26,8 @@ missed every bulb that was switched off at the wall at that moment.
   bulb never gets a power cycle. The script opens pairing, cuts the relay for
   five seconds, switches it back on (retrying, because the switch reaches the
   hub through those same bulbs) and puts the stairs back at their level. It
-  runs by itself on Wednesdays at 14:30 while fewer than ten stair bulbs answer.
+  runs by itself when a stair bulb has not answered for half an hour (checked
+  hourly), at most once in twenty hours and only between 09:00 and 21:00.
 - **Manual jobs.** A local-only webhook (`vbr_room_lights_webhook_id` in the
   box's `secrets.yaml`) takes `{"do": "stairs"}` or
   `{"do": "reset", "groups": ["light.<house>_<area>_lights"]}`.

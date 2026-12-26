@@ -87,7 +87,12 @@ def test_stair_recovery_power_cycles_the_relay_once_and_always_switches_it_back_
     assert "is_state(relay, 'on') or repeat.index >= 20" in recover
     assert "mode: single" in recover
 
-    assert 'at: "14:30:00"' in schedule
-    assert "now().isoweekday() == 3 and ns.live < 10" in schedule
+    # Hourly check: a bulb silent for half an hour, at most one try in twenty
+    # hours, daytime only (bulbs come back at full brightness for a moment).
+    assert "trigger: time_pattern" in schedule and "minutes: 30" in schedule
+    assert "light.state == 'unavailable'" in schedule
+    assert "(now() - light.last_changed).total_seconds() >= 1800" in schedule
+    assert "(now() - last).total_seconds() >= 72000" in schedule
+    assert "ns.missing > 0 and rested and 9 <= now().hour < 21" in schedule
     assert "webhook_id: !secret vbr_room_lights_webhook_id" in schedule
     assert "local_only: true" in schedule

@@ -423,14 +423,16 @@ automation:
     max_exceeded: silent
 
   - id: "room_lights_v1___HOUSE___maintenance"
-    alias: "Room Lights V1 __HOUSE__: Stair Recovery Schedule And Manual Jobs"
+    alias: "Room Lights V1 __HOUSE__: Stair Recovery Check And Manual Jobs"
     description: >-
-      Wednesdays at 14:30, while any of the ten stair bulbs is missing, try
-      the stair recovery. The local webhook runs a job by hand.
+      Checked every hour: when a stair bulb has not answered for half an hour,
+      run the stair recovery. At most once in twenty hours and only between
+      09:00 and 21:00, so a bulb that is really dead costs one five-second
+      blip a day until it is replaced. The local webhook runs a job by hand.
     triggers:
-      - trigger: time
-        at: "14:30:00"
-        id: weekly
+      - trigger: time_pattern
+        minutes: 30
+        id: check
       - trigger: webhook
         webhook_id: !secret vbr_room_lights_webhook_id
         allowed_methods:
@@ -442,14 +444,17 @@ automation:
         {% if trigger.id == 'asked' %}
           {{ trigger.json.get('do', '') if trigger.json is mapping else '' }}
         {% else %}
-          {% set ns = namespace(live=0) %}
+          {% set ns = namespace(missing=0) %}
           {% for light in states.light %}
             {% if light.entity_id.startswith('light.__HOUSE___stairway_light_')
-                  and light.state in ['on', 'off'] %}
-              {% set ns.live = ns.live + 1 %}
+                  and light.state == 'unavailable'
+                  and (now() - light.last_changed).total_seconds() >= 1800 %}
+              {% set ns.missing = ns.missing + 1 %}
             {% endif %}
           {% endfor %}
-          {{ 'stairs' if now().isoweekday() == 3 and ns.live < 10 else '' }}
+          {% set last = state_attr('script.room_lights_v1___HOUSE___stair_recover', 'last_triggered') %}
+          {% set rested = last is none or (now() - last).total_seconds() >= 72000 %}
+          {{ 'stairs' if ns.missing > 0 and rested and 9 <= now().hour < 21 else '' }}
         {% endif %}
       groups: >-
         {{ trigger.json.get('groups', [])
