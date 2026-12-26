@@ -1,0 +1,472 @@
+# Room Lights V1
+# Replace __HOUSE__ with 193 or 195 before installation.
+#
+# Three jobs, all keyed on the bulb names (<house>.<area>.light.<n> in
+# Zigbee2MQTT, light.<house>_<area>_light_<n> in Home Assistant):
+#
+# 1. Group keeper. A bulb's Zigbee group lives inside the bulb. One that
+#    factory-resets (a few quick off/ons at the wall switch) and rejoins has
+#    forgotten it, so anything addressed to the room group skips it. Every
+#    bulb is put back in its room group whenever it powers on or re-pairs.
+# 2. Checkout reset. After a checkout each bulb of the room goes back to full
+#    brightness and warm white once: at once if it has power, otherwise the
+#    first time it is switched on. (A single command at checkout time never
+#    reaches a bulb that is off at the wall.)
+# 3. Stair recovery. Stair bulbs never lose power, and a reset bulb only looks
+#    for a network just after power-up. Once a week, while any stair bulb is
+#    missing, pairing is opened and the stair relay is switched off and on
+#    once. One power cycle does not reset a paired bulb.
+#
+# Needs in secrets.yaml: vbr_room_lights_webhook_id (random, local to the
+# box). Posting to that webhook from the box itself runs a job by hand:
+#   {"do": "stairs"}
+#   {"do": "reset", "groups": ["light.__HOUSE___3_lights"]}
+
+template:
+  # Bulbs still owed a reset (entity ids). Added at checkout, removed as each
+  # bulb confirms the reset.
+  - triggers:
+      - trigger: event
+        event_type: vbr_room_light_reset
+    sensor:
+      - name: "__HOUSE__ Room Light Reset Pending V1"
+        unique_id: "room_lights_v1___HOUSE___reset_pending"
+        icon: mdi:lightbulb-auto
+        state: "{{ now().strftime('%Y-%m-%d %H:%M:%S') }}"
+        attributes:
+          # Rendered here, where `this` (the previous state) is available.
+          bulbs: >-
+            {% set data = trigger.event.data
+               if trigger.event is defined and trigger.event.data is mapping else {} %}
+            {% set previous = this.attributes.get('bulbs', [])
+               if this is defined and this.attributes is defined else [] %}
+            {% set previous = previous
+               if previous is sequence and previous is not string else [] %}
+            {% set add = data.get('add', []) %}
+            {% set add = add if add is sequence and add is not string else [] %}
+            {% set remove = data.get('remove', []) %}
+            {% set remove = remove if remove is sequence and remove is not string else [] %}
+            {% set ns = namespace(out=[]) %}
+            {% for bulb in (previous | list) + (add | list) %}
+              {% if bulb is string and bulb not in remove and bulb not in ns.out %}
+                {% set ns.out = ns.out + [bulb] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+
+script:
+  room_lights_v1___HOUSE___queue_reset:
+    alias: "Room Lights V1 __HOUSE__: Queue Reset"
+    description: >-
+      Queue a reset for every bulb of the given room groups
+      (light.<house>_<area>_lights or _lamps).
+    mode: parallel
+    max: 10
+    fields:
+      groups:
+        description: Room group entity ids
+    sequence:
+      - variables:
+          bulbs: >-
+            {% set wanted = groups if groups is sequence and groups is not string else [] %}
+            {% set ns = namespace(out=[]) %}
+            {% for group in wanted %}
+              {% set prefix = (group | string)[:-1] ~ '_' %}
+              {% for light in states.light %}
+                {% set tail = light.entity_id[(prefix | length):] %}
+                {% if light.entity_id.startswith(prefix) and tail | length > 0
+                      and tail | regex_match('^[0-9]+$')
+                      and light.entity_id not in ns.out %}
+                  {% set ns.out = ns.out + [light.entity_id] %}
+                {% endif %}
+              {% endfor %}
+            {% endfor %}
+            {{ ns.out }}
+      - condition: template
+        value_template: "{{ bulbs | count > 0 }}"
+      - event: vbr_room_light_reset
+        event_data:
+          house: "__HOUSE__"
+          add: "{{ bulbs }}"
+
+  room_lights_v1___HOUSE___stair_recover:
+    alias: "Room Lights V1 __HOUSE__: Stair Recovery"
+    description: >-
+      Open pairing and switch the stair relay off and on once, so reset stair
+      bulbs look for the network again.
+    mode: single
+    max_exceeded: silent
+    sequence:
+      - variables:
+          relay: switch.__HOUSE___stairway_lightswitch_relay
+          level: "{{ state_attr('light.__HOUSE___stairway_lights', 'brightness') }}"
+      # Only from a known-good start: the relay is the stairs' only power.
+      - condition: template
+        value_template: "{{ is_state(relay, 'on') }}"
+      - action: mqtt.publish
+        continue_on_error: true
+        data:
+          topic: zigbee2mqtt/bridge/request/permit_join
+          payload: '{"value": true, "time": 254}'
+          qos: 0
+          retain: false
+      - action: switch.turn_off
+        target:
+          entity_id: "{{ relay }}"
+      - delay: "00:00:05"
+      - repeat:
+          sequence:
+            - action: switch.turn_on
+              continue_on_error: true
+              target:
+                entity_id: "{{ relay }}"
+            - delay: "00:00:03"
+          until:
+            - condition: template
+              value_template: "{{ is_state(relay, 'on') or repeat.index >= 20 }}"
+      # The bulbs come back at whatever level they last held; put the stairs
+      # back to the level they had, now and again once new bulbs have joined.
+      - repeat:
+          for_each: ["00:00:20", "00:02:30"]
+          sequence:
+            - delay: "{{ repeat.item }}"
+            - if:
+                - condition: template
+                  value_template: "{{ level is number and level > 0 }}"
+              then:
+                - action: light.turn_on
+                  continue_on_error: true
+                  target:
+                    entity_id: light.__HOUSE___stairway_lights
+                  data:
+                    brightness: "{{ level | int }}"
+
+automation:
+  - id: "room_lights_v1___HOUSE___group_keeper"
+    alias: "Room Lights V1 __HOUSE__: Group Keeper"
+    description: >-
+      Put a bulb back in its Zigbee room group whenever it powers on or
+      re-pairs. Adding a bulb that is already a member changes nothing.
+    triggers:
+      - trigger: mqtt
+        topic: zigbee2mqtt/bridge/event
+    variables:
+      kind: >-
+        {% set payload = trigger.payload_json
+           if trigger.payload_json is defined
+              and trigger.payload_json is mapping else {} %}
+        {{ payload.get('type', '') | default('', true) | string | trim | lower }}
+      interview_status: >-
+        {% set payload = trigger.payload_json
+           if trigger.payload_json is defined
+              and trigger.payload_json is mapping else {} %}
+        {% set raw_data = payload.get('data', {}) %}
+        {% set data = raw_data if raw_data is mapping else {} %}
+        {{ data.get('status', '') | default('', true) | string | trim | lower }}
+      device_name: >-
+        {% set payload = trigger.payload_json
+           if trigger.payload_json is defined
+              and trigger.payload_json is mapping else {} %}
+        {% set raw_data = payload.get('data', {}) %}
+        {% set data = raw_data if raw_data is mapping else {} %}
+        {{ data.get('friendly_name', '') | default('', true) | string | trim }}
+      group_name: >-
+        {% set parts = (device_name | string).split('.') %}
+        {{ parts[0] ~ '.' ~ parts[1] ~ '.' ~ parts[2] ~ 's'
+           if parts | count == 4 and parts[0] == '__HOUSE__'
+              and parts[2] in ['light', 'lamp'] else '' }}
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ group_name | string | length > 0
+             and (kind == 'device_announce'
+                  or (kind == 'device_interview' and interview_status == 'successful')) }}
+    actions:
+      # A bulb that has just powered on is not listening yet.
+      - delay: "00:00:06"
+      - action: mqtt.publish
+        continue_on_error: true
+        data:
+          topic: zigbee2mqtt/bridge/request/group/members/add
+          payload: "{{ {'group': group_name | string, 'device': device_name | string} | to_json }}"
+          qos: 0
+          retain: false
+    mode: parallel
+    max: 60
+    max_exceeded: silent
+
+  - id: "room_lights_v1___HOUSE___checkout_reset"
+    alias: "Room Lights V1 __HOUSE__: Checkout Reset"
+    description: >-
+      At checkout time, queue a reset for every bulb of the room that was let.
+    variables:
+      room_map:
+        "__HOUSE___1": [light.__HOUSE___1_lights]
+        "__HOUSE___2": [light.__HOUSE___2_lights]
+        "__HOUSE___3": [light.__HOUSE___3_lights, light.__HOUSE___c_lights, light.__HOUSE___3_lamps]
+        "__HOUSE___4": [light.__HOUSE___4_lights, light.__HOUSE___4_lamps]
+        "__HOUSE___5": [light.__HOUSE___5_lights]
+        "__HOUSE___6": [light.__HOUSE___6_lights]
+        "__HOUSE___a": [light.__HOUSE___1_lights, light.__HOUSE___2_lights]
+        "__HOUSE___b":
+          - light.__HOUSE___4_lights
+          - light.__HOUSE___5_lights
+          - light.__HOUSE___6_lights
+          - light.__HOUSE___4_lamps
+        whole:
+          - light.__HOUSE___1_lights
+          - light.__HOUSE___2_lights
+          - light.__HOUSE___3_lights
+          - light.__HOUSE___4_lights
+          - light.__HOUSE___5_lights
+          - light.__HOUSE___6_lights
+          - light.__HOUSE___c_lights
+          - light.__HOUSE___3_lamps
+          - light.__HOUSE___4_lamps
+    triggers:
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___1_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___1"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___2_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___2"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___3_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___3"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___4_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___4"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___5_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___5"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___6_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___6"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___a_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___a"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE___b_calendar
+        event: end
+        offset: "11:00:00"
+        id: "__HOUSE___b"
+      - trigger: calendar
+        entity_id: calendar.__HOUSE__vbr_calendar
+        event: end
+        offset: "11:00:00"
+        id: whole
+      - trigger: calendar
+        entity_id: calendar.193195vbr_calendar
+        event: end
+        offset: "11:00:00"
+        id: whole
+    conditions:
+      - condition: state
+        entity_id: input_boolean.renovation_mode___HOUSE__
+        state: "off"
+      - condition: template
+        value_template: >-
+          {% set s = (trigger.calendar_event.summary or '') | lower %}
+          {{ 'blocked' not in s and 'shut down' not in s }}
+    actions:
+      - action: script.room_lights_v1___HOUSE___queue_reset
+        data:
+          groups: "{{ room_map[trigger.id] }}"
+    mode: parallel
+    max: 10
+
+  - id: "room_lights_v1___HOUSE___reset_deliver"
+    alias: "Room Lights V1 __HOUSE__: Deliver Reset"
+    description: >-
+      Reset each queued bulb once: straight away if it has power, otherwise
+      when it next powers on. A bulb leaves the queue only after it confirms.
+    triggers:
+      - trigger: event
+        event_type: vbr_room_light_reset
+        id: queued
+      - trigger: mqtt
+        topic: zigbee2mqtt/bridge/event
+        id: power_on
+    variables:
+      candidates: >-
+        {% if trigger.id == 'queued' %}
+          {% set add = trigger.event.data.get('add', [])
+             if trigger.event.data is mapping else [] %}
+          {{ add if add is sequence and add is not string else [] }}
+        {% else %}
+          {% set payload = trigger.payload_json
+             if trigger.payload_json is defined
+                and trigger.payload_json is mapping else {} %}
+          {% set raw_data = payload.get('data', {}) %}
+          {% set data = raw_data if raw_data is mapping else {} %}
+          {% set name = data.get('friendly_name', '') | default('', true) | string | trim %}
+          {% set entity = 'light.' ~ name | replace('.', '_') %}
+          {% set pending = state_attr('sensor.__HOUSE___room_light_reset_pending_v1', 'bulbs') %}
+          {% set pending = pending if pending is sequence and pending is not string else [] %}
+          {{ [entity] if payload.get('type', '') == 'device_announce' and entity in pending else [] }}
+        {% endif %}
+    conditions:
+      - condition: template
+        value_template: "{{ candidates | count > 0 }}"
+    actions:
+      # A bulb that has just powered on is not listening yet.
+      - delay: "00:00:04"
+      - variables:
+          bulbs: >-
+            {% set ns = namespace(out=[]) %}
+            {% for bulb in candidates %}
+              {% if states(bulb) in ['on', 'off'] %}
+                {% set ns.out = ns.out + [bulb] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+          was_off: >-
+            {% set ns = namespace(out=[]) %}
+            {% for bulb in candidates %}
+              {% if is_state(bulb, 'off') %}
+                {% set ns.out = ns.out + [bulb] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+          warm: >-
+            {% set ns = namespace(out=[]) %}
+            {% for bulb in candidates %}
+              {% if states(bulb) in ['on', 'off']
+                    and 'color_temp' in (state_attr(bulb, 'supported_color_modes') or []) %}
+                {% set ns.out = ns.out + [bulb] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+      - condition: template
+        value_template: "{{ bulbs | count > 0 }}"
+      - repeat:
+          count: 2
+          sequence:
+            - variables:
+                todo: >-
+                  {% set ns = namespace(out=[]) %}
+                  {% for bulb in bulbs %}
+                    {% if repeat.index == 1
+                          or not (is_state(bulb, 'on')
+                                  and (state_attr(bulb, 'brightness') | int(0)) >= 250) %}
+                      {% set ns.out = ns.out + [bulb] %}
+                    {% endif %}
+                  {% endfor %}
+                  {{ ns.out }}
+            - if:
+                - condition: template
+                  value_template: "{{ todo | reject('in', warm) | list | count > 0 }}"
+              then:
+                - action: light.turn_on
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ todo | reject('in', warm) | list }}"
+                  data:
+                    brightness_pct: 100
+            - if:
+                - condition: template
+                  value_template: "{{ todo | select('in', warm) | list | count > 0 }}"
+              then:
+                - action: light.turn_on
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ todo | select('in', warm) | list }}"
+                  data:
+                    brightness_pct: 100
+                    color_temp_kelvin: 2500
+            - if:
+                - condition: template
+                  value_template: "{{ todo | count > 0 }}"
+              then:
+                - delay: "00:00:04"
+      - variables:
+          confirmed: >-
+            {% set ns = namespace(out=[]) %}
+            {% for bulb in bulbs %}
+              {% if is_state(bulb, 'on')
+                    and (state_attr(bulb, 'brightness') | int(0)) >= 250 %}
+                {% set ns.out = ns.out + [bulb] %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.out }}
+      # A bulb that was switched off in the app goes back off.
+      - if:
+          - condition: template
+            value_template: "{{ confirmed | select('in', was_off) | list | count > 0 }}"
+        then:
+          - action: light.turn_off
+            continue_on_error: true
+            target:
+              entity_id: "{{ confirmed | select('in', was_off) | list }}"
+      - condition: template
+        value_template: "{{ confirmed | count > 0 }}"
+      - event: vbr_room_light_reset
+        event_data:
+          house: "__HOUSE__"
+          remove: "{{ confirmed }}"
+    mode: parallel
+    max: 30
+    max_exceeded: silent
+
+  - id: "room_lights_v1___HOUSE___maintenance"
+    alias: "Room Lights V1 __HOUSE__: Stair Recovery Schedule And Manual Jobs"
+    description: >-
+      Wednesdays at 14:30, while any of the ten stair bulbs is missing, try
+      the stair recovery. The local webhook runs a job by hand.
+    triggers:
+      - trigger: time
+        at: "14:30:00"
+        id: weekly
+      - trigger: webhook
+        webhook_id: !secret vbr_room_lights_webhook_id
+        allowed_methods:
+          - POST
+        local_only: true
+        id: asked
+    variables:
+      job: >-
+        {% if trigger.id == 'asked' %}
+          {{ trigger.json.get('do', '') if trigger.json is mapping else '' }}
+        {% else %}
+          {% set ns = namespace(live=0) %}
+          {% for light in states.light %}
+            {% if light.entity_id.startswith('light.__HOUSE___stairway_light_')
+                  and light.state in ['on', 'off'] %}
+              {% set ns.live = ns.live + 1 %}
+            {% endif %}
+          {% endfor %}
+          {{ 'stairs' if now().isoweekday() == 3 and ns.live < 10 else '' }}
+        {% endif %}
+      groups: >-
+        {{ trigger.json.get('groups', [])
+           if trigger.id == 'asked' and trigger.json is mapping else [] }}
+    actions:
+      - choose:
+          - conditions:
+              - condition: template
+                value_template: "{{ job == 'stairs' }}"
+            sequence:
+              - action: script.room_lights_v1___HOUSE___stair_recover
+          - conditions:
+              - condition: template
+                value_template: "{{ job == 'reset' }}"
+            sequence:
+              - action: script.room_lights_v1___HOUSE___queue_reset
+                data:
+                  groups: "{{ groups }}"
+    mode: queued
+    max: 5
